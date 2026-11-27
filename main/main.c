@@ -10,6 +10,7 @@
 #include "esp_check.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "driver/gpio.h"
 
 #include "easy_gpio.h"
 #include "lora.h"
@@ -46,13 +47,17 @@ static const uint8_t s_node_id = NODE_PANTRY;
 #define PIN_SW_DOCK      21
 #define PIN_BTN_MANUAL   9
 
-#define DOCK_SIMULATION_JUMPER 1
+#define DOCK_SIMULATION_JUMPER  1
 #define PRS_SIMULASI_MEKANISME 1
 #define PRS_ENABLE_ACTUATORS   0
 #define PRS_CALIBRATION_OK     0
-#define PRS_ALLOW_STOCK_RESET  0
+#define PRS_PCB_VERIFIED       0
 #define PRS_PHYSICAL_ENABLED   (PRS_ENABLE_ACTUATORS && !PRS_SIMULASI_MEKANISME)
 #define DOCK_ACTIVE_LEVEL      LOW
+
+#if PRS_ENABLE_ACTUATORS && !PRS_PCB_VERIFIED
+#error "Verifikasi PCB, header uji, catu daya dan limit switch sebelum mengaktifkan aktuator"
+#endif
 
 #define ENABLE_MANUAL_BUTTON  1
 
@@ -65,7 +70,8 @@ _Static_assert(TOTAL_SLOT == DOCK_SIDES * 2, "Setiap sisi punya 2 jalur stok");
 #define LORA_FREQ_HZ     433000000
 #define LORA_TX_POWER_MW 9
 #define TASK_POLL_MS     10
-#define STATUS_LOG_MS    5000
+#define STATUS_LOG_MS    30000
+#define TX_ERROR_LOG_MS  10000
 #define DOCK_DEBOUNCE_MS 30
 #define BUTTON_DEBOUNCE_MS 30
 #define BUTTON_HOLD_MS   3000
@@ -74,16 +80,15 @@ _Static_assert(TOTAL_SLOT == DOCK_SIDES * 2, "Setiap sisi punya 2 jalur stok");
 #define SERVO_US_GREEN   1200  
 #define SERVO_US_RED     1533  
 #define SERVO_DELAY_MS   400
-#define PULL_MS          1500
+#define PRS_N20_TRAVEL_MM                  660UL
+#define PRS_N20_ASSUMED_OUTPUT_RPM         300UL
+#define PRS_N20_ASSUMED_PULLEY_DIAMETER_MM 9UL
+#define PRS_N20_PI_SCALED                 3141593ULL
+#define PRS_N20_TRAVEL_TIME_MS ((PRS_N20_TRAVEL_MM * 60000000000ULL + (PRS_N20_ASSUMED_OUTPUT_RPM * PRS_N20_ASSUMED_PULLEY_DIAMETER_MM * PRS_N20_PI_SCALED) - 1ULL) / (PRS_N20_ASSUMED_OUTPUT_RPM * PRS_N20_ASSUMED_PULLEY_DIAMETER_MM * PRS_N20_PI_SCALED))
+#define PRS_VIRTUAL_PULL_MS                1500
+#define PRS_MOTOR_STOP_MARGIN_MS   250
+#define PULL_MS (PRS_PHYSICAL_ENABLED ? PRS_N20_TRAVEL_TIME_MS : PRS_VIRTUAL_PULL_MS)
 #define DRONE_FRESH_MS   500
-
-#if PRS_ENABLE_ACTUATORS && (PRS_SIMULASI_MEKANISME || !PRS_CALIBRATION_OK)
-#error "Aktuator Pantry memerlukan mode fisik dan kalibrasi mekanisme"
-#endif
-
-#if PRS_ENABLE_ACTUATORS && !defined(CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG)
-#error "GPIO20/21 PRS membutuhkan konsol USB Serial JTAG dan UART0 nonaktif"
-#endif
 
 typedef enum {
     CMD_NONE     = 0x0,
@@ -123,20 +128,39 @@ static bool s_stock_used[TOTAL_SLOT];
 static bool s_mag_side_used[DOCK_SIDES];
 static bool s_is_docked;
 static uint16_t s_motor_mask;
+static bool s_recovery_required;
+
+static const uint8_t s_motor_bit[TOTAL_SLOT] = {
+    1, 6, 2, 7, 3, 5, 4, 0, 8, 9, 10, 14
+};
+
+static uint16_t motor_bit_mask(int index)
+{
+    if (index < 0 || index >= TOTAL_SLOT) return 0;
+    return (uint16_t)(1U << s_motor_bit[index]);
+}
 static lane_t s_current_lane = LANE_NONE;
+static uint32_t s_lane_changed_ms;
 static pull_state_t s_pull = { .stage = PULL_IDLE, .lane = LANE_NONE,
                                .stock_slot = -1, .mag_side = -1 };
 
 static uint8_t s_latched_cmd = CMD_NONE;
+static uint8_t s_idle_frames;
+static esp_timer_handle_t s_motor_watchdog;
+static volatile bool s_motor_watchdog_fired;
 static uint32_t s_rx_main;
 static uint32_t s_tx_count;
 static uint32_t s_tx_failed;
+static uint32_t s_tx_error_logged_ms;
+static bool s_tx_error_active;
+static bool s_tx_error_notified;
 static uint8_t s_event_pending;
 static bool s_dock_synced;
 static uint8_t s_drone_slots[DOCK_SIDES];
 static uint8_t s_remote_drone_id;
 static uint32_t s_sync_count;
 static uint32_t s_last_drone_ms;
+static uint32_t s_manual_reset_count;
 
 static uint32_t servo_us_to_duty(uint16_t us)
 {
@@ -152,7 +176,8 @@ static esp_err_t set_lane(lane_t lane)
     esp_err_t err = !PRS_PHYSICAL_ENABLED ? ESP_OK : analogWrite(PIN_SERVO, servo_us_to_duty(us));
     if (err == ESP_OK) {
         s_current_lane = lane;
-        ESP_LOGI(TAG, "%s jalur %s", !PRS_PHYSICAL_ENABLED ? "Simulasi servo" : "Servo diarahkan ke", lane == LANE_GREEN ? "HIJAU" : "MERAH");
+        s_lane_changed_ms = millis();
+        ESP_LOGD(TAG, "Jalur servo: %s", lane == LANE_GREEN ? "HIJAU" : "MERAH");
     } else {
         ESP_LOGE(TAG, "Gagal mengatur servo jalur: %s", esp_err_to_name(err));
     }
@@ -167,20 +192,52 @@ static void sr_write(uint16_t value)
     digitalWrite(PIN_SR_LATCH, HIGH);
 }
 
-static void motor_set(int index, bool on)
+static void motor_watchdog_callback(void *arg)
 {
-    if (index < 0 || index >= TOTAL_SLOT) return;
-    if (on) s_motor_mask |= (uint16_t)(1U << index);
-    else    s_motor_mask &= (uint16_t)~(1U << index);
-    if (PRS_PHYSICAL_ENABLED) {
-        sr_write(s_motor_mask);
-        digitalWrite(PIN_EN_MOTOR, s_motor_mask != 0 ? HIGH : LOW);
+    (void)arg;
+    gpio_set_level((gpio_num_t)PIN_EN_MOTOR, 0);
+    s_motor_watchdog_fired = true;
+}
+
+static bool motor_set(int index, bool on)
+{
+    if (index < 0 || index >= TOTAL_SLOT) return false;
+    if (!on) {
+        digitalWrite(PIN_EN_MOTOR, LOW);
+        if (s_motor_watchdog) esp_timer_stop(s_motor_watchdog);
+        s_motor_mask = 0;
+        if (PRS_PHYSICAL_ENABLED) sr_write(s_motor_mask);
+        return true;
     }
+    s_motor_mask = motor_bit_mask(index);
+    if (!PRS_PHYSICAL_ENABLED) return true;
+    digitalWrite(PIN_EN_MOTOR, LOW);
+    if (digitalRead(PIN_SW_DOCK) != DOCK_ACTIVE_LEVEL) {
+        s_motor_mask = 0;
+        sr_write(0);
+        return false;
+    }
+    s_motor_watchdog_fired = false;
+    sr_write(s_motor_mask);
+    esp_err_t err = esp_timer_start_once(s_motor_watchdog,
+                            (uint64_t)(PULL_MS + PRS_MOTOR_STOP_MARGIN_MS) * 1000u);
+    if (err != ESP_OK) {
+        gpio_set_level((gpio_num_t)PIN_EN_MOTOR, 0);
+        s_motor_mask = 0;
+        sr_write(0);
+        ESP_LOGE(TAG, "Timer pengaman motor gagal: %s", esp_err_to_name(err));
+        return false;
+    }
+    digitalWrite(PIN_EN_MOTOR, HIGH);
+    ESP_LOGI(TAG, "MOTOR %d: ON, SR=0x%04X, target=%llu ms",
+             index + 1, (unsigned)s_motor_mask, (unsigned long long)PULL_MS);
+    return true;
 }
 
 static void motors_off(void)
 {
     digitalWrite(PIN_EN_MOTOR, LOW);
+    if (s_motor_watchdog) esp_timer_stop(s_motor_watchdog);
     s_motor_mask = 0;
     sr_write(0);
 }
@@ -196,9 +253,14 @@ static void reset_pull_state(void)
 static void abort_pull(void)
 {
     if (s_pull.stage == PULL_IDLE) return;
+    bool posisi_tidak_pasti = PRS_PHYSICAL_ENABLED && s_pull.stage == PULL_MOTOR_ON;
     motors_off();
     reset_pull_state();
-    ESP_LOGW(TAG, "Pengambilan dihentikan karena drone meninggalkan dock");
+    if (posisi_tidak_pasti) {
+        s_recovery_required = true;
+        ESP_LOGW(TAG, "PICK TERKUNCI: posisi carrier tidak pasti; periksa magazine, siapkan stok lalu reset manual");
+    }
+    ESP_LOGD(TAG, "Pengambilan dihentikan, motor dimatikan");
 }
 
 static void send_status(void)
@@ -221,9 +283,21 @@ static void send_status(void)
     esp_err_t err = lora_send(s_radio, pkt, PKT_LEN, 0);
     if (err == ESP_OK) {
         s_tx_count++;
+        if (s_tx_error_active && s_tx_error_notified) {
+            ESP_LOGI(TAG, "TX Pantry pulih, total gagal=%lu", (unsigned long)s_tx_failed);
+            s_tx_error_notified = false;
+        }
+        s_tx_error_active = false;
     } else {
         s_tx_failed++;
-        ESP_LOGE(TAG, "Gagal kirim status Pantry: %s", esp_err_to_name(err));
+        uint32_t now_ms = millis();
+        if (s_tx_failed == 1 || (uint32_t)(now_ms - s_tx_error_logged_ms) >= TX_ERROR_LOG_MS) {
+            ESP_LOGE(TAG, "TX Pantry gagal (%s), total=%lu",
+                     esp_err_to_name(err), (unsigned long)s_tx_failed);
+            s_tx_error_logged_ms = now_ms;
+            s_tx_error_notified = true;
+        }
+        s_tx_error_active = true;
     }
 }
 
@@ -231,10 +305,14 @@ static void handle_main_command(uint8_t cmd)
 {
     bool new_event = false;
     if (cmd == CMD_NONE) {
-        s_latched_cmd = CMD_NONE;
-    } else if (cmd != s_latched_cmd) {
-        s_latched_cmd = cmd;
-        new_event = true;
+        if (s_idle_frames < 2) s_idle_frames++;
+        if (s_idle_frames >= 2) s_latched_cmd = CMD_NONE;
+    } else {
+        s_idle_frames = 0;
+        if (cmd != s_latched_cmd) {
+            s_latched_cmd = cmd;
+            new_event = true;
+        }
     }
 
     if (!new_event) return;
@@ -270,6 +348,7 @@ static void on_rx(lora_t *radio, const lora_packet_t *p, void *ctx)
     }
 
     uint8_t ack = 0;
+    bool stok_habis = false;
     portENTER_CRITICAL(&s_mux);
     s_remote_drone_id = drone_id;
     s_last_drone_ms = millis();
@@ -283,6 +362,13 @@ static void on_rx(lora_t *radio, const lora_packet_t *p, void *ctx)
             ack = event;
             s_event_pending = 0;
             s_sync_count++;
+            stok_habis = true;
+            for (int i = 0; i < TOTAL_SLOT; i++) {
+                if (!s_stock_used[i]) {
+                    stok_habis = false;
+                    break;
+                }
+            }
         }
     }
     if (s_is_docked && s_pull.stage == PULL_IDLE && s_event_pending == 0) {
@@ -292,15 +378,23 @@ static void on_rx(lora_t *radio, const lora_packet_t *p, void *ctx)
     }
     portEXIT_CRITICAL(&s_mux);
     if (ack) {
-        ESP_LOGI(TAG, "Sinkronisasi berhasil: Drone mencatat slot %u, jenis %s",
+        ESP_LOGI(TAG, "SINKRON OK: Drone slot %u=%s",
                  (unsigned)((ack - 1) % DOCK_SIDES + 1), ack <= DOCK_SIDES ? "HIJAU" : "MERAH");
+        if (stok_habis) {
+            ESP_LOGW(TAG, "SEMUA STOK HABIS: lepas Drone, kembalikan carrier dan isi ulang 12 payload");
+            ESP_LOGW(TAG, "Tahan tombol GPIO%d selama %u detik untuk RESET MANUAL",
+                     PIN_BTN_MANUAL, (unsigned)(BUTTON_HOLD_MS / 1000));
+        }
     }
 }
 
 static void start_pull(lane_t lane, uint32_t now)
 {
-    if (!s_is_docked) {
-        ESP_LOGW(TAG, "Picking ditolak: jumper docking belum terpasang");
+    if (!s_is_docked || (PRS_PHYSICAL_ENABLED && digitalRead(PIN_SW_DOCK) != DOCK_ACTIVE_LEVEL)) {
+        return;
+    }
+    if (s_recovery_required) {
+        ESP_LOGW(TAG, "Picking ditolak: perlu pemeriksaan carrier dan reset manual");
         return;
     }
     if (!s_dock_synced || s_last_drone_ms == 0 ||
@@ -319,24 +413,13 @@ static void start_pull(lane_t lane, uint32_t now)
 
     int stock_slot = -1, side = -1;
     portENTER_CRITICAL(&s_mux);
-    for (int i = 0; i < DOCK_SIDES; i++) {
-        if (!s_mag_side_used[i] && s_drone_slots[i] == 0) {
+    for (int i = 0; i < DOCK_SIDES; ++i) {
+        int physical_stock = 2 * i + (int)lane;
+        if (!s_mag_side_used[i] && s_drone_slots[i] == 0 &&
+            !s_stock_used[physical_stock]) {
             side = i;
+            stock_slot = physical_stock;
             break;
-        }
-    }
-    if (side >= 0) {
-        if (!PRS_PHYSICAL_ENABLED) {
-            for (int i = 0; i < DOCK_SIDES; ++i) {
-                int idx = i * 2 + lane;
-                if (!s_stock_used[idx]) {
-                    stock_slot = idx;
-                    break;
-                }
-            }
-        } else {
-            int idx = side * 2 + lane;
-            if (!s_stock_used[idx]) stock_slot = idx;
         }
     }
     portEXIT_CRITICAL(&s_mux);
@@ -347,20 +430,37 @@ static void start_pull(lane_t lane, uint32_t now)
     }
     bool servo_moves = s_current_lane != lane;
     if (set_lane(lane) != ESP_OK) return;
+    if (PRS_PHYSICAL_ENABLED && (uint32_t)(millis() - s_lane_changed_ms) < SERVO_DELAY_MS) servo_moves = true;
     s_pull.lane = lane;
     s_pull.stock_slot = stock_slot;
     s_pull.mag_side = side;
     s_pull.stage_since_ms = now;
     s_pull.stage = servo_moves ? PULL_SERVO_SETTLING : PULL_MOTOR_ON;
-    ESP_LOGI(TAG, "%s PICK ONE %s: stok PRS %u menuju slot Drone %u",
-             !PRS_PHYSICAL_ENABLED ? "SIMULASI" : "MULAI",
+    ESP_LOGI(TAG, "PICK %s (%s): stok %u -> Drone slot %u, lane %s",
              lane == LANE_GREEN ? "HIJAU" : "MERAH",
-             (unsigned)(stock_slot + 1), (unsigned)(side + 1));
-    if (!servo_moves) motor_set(stock_slot, true);
+             PRS_PHYSICAL_ENABLED ? "FISIK" : "VIRTUAL",
+             (unsigned)(stock_slot + 1), (unsigned)(side + 1),
+             servo_moves ? "BERPINDAH" : "TETAP");
+    if (!servo_moves && !motor_set(stock_slot, true)) {
+        reset_pull_state();
+        ESP_LOGE(TAG, "Picking dibatalkan: motor gagal diaktifkan");
+    }
 }
 
 static void service_pull(uint32_t now)
 {
+    if (PRS_PHYSICAL_ENABLED && s_pull.stage != PULL_IDLE &&
+        digitalRead(PIN_SW_DOCK) != DOCK_ACTIVE_LEVEL) {
+        abort_pull();
+        ESP_LOGW(TAG, "PICK DIBATALKAN: input docking tidak aktif");
+        return;
+    }
+    if (s_motor_watchdog_fired) {
+        s_motor_watchdog_fired = false;
+        abort_pull();
+        ESP_LOGE(TAG, "Motor dihentikan oleh timer pengaman");
+        return;
+    }
     if (PRS_PHYSICAL_ENABLED && s_pull.stage != PULL_IDLE &&
         (s_last_drone_ms == 0 || (uint32_t)(now - s_last_drone_ms) > DRONE_FRESH_MS)) {
         abort_pull();
@@ -369,7 +469,11 @@ static void service_pull(uint32_t now)
     }
     if (s_pull.stage == PULL_SERVO_SETTLING &&
         (uint32_t)(now - s_pull.stage_since_ms) >= SERVO_DELAY_MS) {
-        motor_set(s_pull.stock_slot, true);
+        if (!motor_set(s_pull.stock_slot, true)) {
+            reset_pull_state();
+            ESP_LOGE(TAG, "Picking dibatalkan: motor gagal diaktifkan");
+            return;
+        }
         s_pull.stage = PULL_MOTOR_ON;
         s_pull.stage_since_ms = now;
     }
@@ -378,12 +482,15 @@ static void service_pull(uint32_t now)
         int slot = s_pull.stock_slot;
         int side = s_pull.mag_side;
         motor_set(slot, false);
+        if (PRS_PHYSICAL_ENABLED) {
+            ESP_LOGI(TAG, "MOTOR %d: OFF, timer selesai; posisi carrier tidak dibaca firmware", slot + 1);
+        }
         portENTER_CRITICAL(&s_mux);
         s_stock_used[slot] = true;
         s_mag_side_used[side] = true;
         s_event_pending = (uint8_t)(side + 1 + (s_pull.lane == LANE_RED ? DOCK_SIDES : 0));
         portEXIT_CRITICAL(&s_mux);
-        ESP_LOGI(TAG, "Selesai ambil: stok %d -> sisi magazine %d (belum diverifikasi sensor)",
+        ESP_LOGI(TAG, "PICK SELESAI: stok %d -> slot %d; menunggu konfirmasi Drone",
                  slot + 1, side + 1);
         reset_pull_state();
     }
@@ -423,17 +530,21 @@ static void service_dock(uint32_t now)
     portEXIT_CRITICAL(&s_mux);
     if (raw) {
 #if DOCK_SIMULATION_JUMPER
-        ESP_LOGI(TAG, "SIMULASI DOCK AKTIF: jumper GPIO%d ke GND terpasang", PIN_SW_DOCK);
+        ESP_LOGI(TAG, "DOCK: MENDARAT (jumper GPIO%d terpasang)", PIN_SW_DOCK);
 #else
-        ESP_LOGI(TAG, "Limit switch Pantry aktif: drone docking");
+        ESP_LOGI(TAG, "DOCK: MENDARAT (limit switch aktif)");
 #endif
     } else {
+        bool sedang_mengambil = s_pull.stage != PULL_IDLE;
         abort_pull();
         xQueueReset(s_cmd_q);
+        if (sedang_mengambil) {
+            ESP_LOGW(TAG, "PICK DIBATALKAN: drone meninggalkan dock");
+        }
 #if DOCK_SIMULATION_JUMPER
-        ESP_LOGI(TAG, "SIMULASI DOCK NONAKTIF: jumper GPIO%d ke GND dilepas", PIN_SW_DOCK);
+        ESP_LOGI(TAG, "DOCK: LEPAS (jumper GPIO%d dilepas)", PIN_SW_DOCK);
 #else
-        ESP_LOGI(TAG, "Limit switch Pantry lepas: dock kosong");
+        ESP_LOGI(TAG, "DOCK: LEPAS (limit switch tidak aktif)");
 #endif
     }
 }
@@ -472,16 +583,44 @@ static void service_manual_button(uint32_t now)
     if (stable_down && !long_done &&
         (uint32_t)(now - press_since) >= BUTTON_HOLD_MS) {
         long_done = true;
-        if (s_pull.stage == PULL_IDLE && PRS_ALLOW_STOCK_RESET) {
-            portENTER_CRITICAL(&s_mux);
-            memset(s_stock_used, 0, sizeof(s_stock_used));
-            memset(s_mag_side_used, 0, sizeof(s_mag_side_used));
-            s_event_pending = 0;
-            s_dock_synced = false;
-            portEXIT_CRITICAL(&s_mux);
-            ESP_LOGW(TAG, "RESET MANUAL: stok dan magazine logis dihapus; periksa ulang stok fisik");
+        if (s_is_docked || dock_input_active()) {
+            ESP_LOGW(TAG, "RESET DITOLAK: Drone masih docking, lepaskan dulu");
+            return;
+        }
+        if (s_pull.stage != PULL_IDLE) {
+            ESP_LOGW(TAG, "RESET DITOLAK: motor masih dalam proses");
+            return;
+        }
+        bool ada_stok_terpakai = false;
+        bool menunggu_konfirmasi = false;
+        uint32_t siklus = 0;
+        portENTER_CRITICAL(&s_mux);
+        menunggu_konfirmasi = (s_event_pending != 0);
+        if (!menunggu_konfirmasi) {
+            for (int i = 0; i < TOTAL_SLOT; i++) {
+                if (s_stock_used[i]) {
+                    ada_stok_terpakai = true;
+                    break;
+                }
+            }
+            if (ada_stok_terpakai || s_recovery_required) {
+                ada_stok_terpakai = true;
+                s_recovery_required = false;
+                memset(s_stock_used, 0, sizeof(s_stock_used));
+                s_dock_synced = false;
+                s_manual_reset_count++;
+                siklus = s_manual_reset_count;
+            }
+        }
+        portEXIT_CRITICAL(&s_mux);
+        if (menunggu_konfirmasi) {
+            ESP_LOGW(TAG, "RESET DITOLAK: pengisian terakhir belum dikonfirmasi Drone");
+        } else if (!ada_stok_terpakai) {
+            ESP_LOGI(TAG, "RESET DIABAIKAN: stok sudah penuh R6/G6");
         } else {
-            ESP_LOGW(TAG, "RESET MANUAL ditolak: reset stok dinonaktifkan atau motor masih aktif");
+            ESP_LOGI(TAG, "RESET MANUAL #%lu: stok R6/G6; carrier dan payload dinyatakan siap oleh operator",
+                     (unsigned long)siklus);
+            ESP_LOGI(TAG, "MAGAZINE DRONE: status slot dipertahankan, tunggu docking dan sinkronisasi");
         }
     }
 }
@@ -509,7 +648,7 @@ static void mechanism_task(void *arg)
             uint8_t red = 0, green = 0;
             char slots[DOCK_SIDES + 1];
             uint8_t pending, active_id;
-            uint32_t synced;
+            uint32_t synced, reset_count;
             portENTER_CRITICAL(&s_mux);
             for (int i = 0; i < DOCK_SIDES; ++i) {
                 if (!s_stock_used[i * 2]) green++;
@@ -520,17 +659,18 @@ static void mechanism_task(void *arg)
             pending = s_event_pending;
             active_id = s_remote_drone_id;
             synced = s_sync_count;
+            reset_count = s_manual_reset_count;
             portEXIT_CRITICAL(&s_mux);
-            ESP_LOGI(TAG, "Diagnostik docking: GPIO%d=%d (%s), status=%s", PIN_SW_DOCK,
-                     digitalRead(PIN_SW_DOCK),
-                     digitalRead(PIN_SW_DOCK) == DOCK_ACTIVE_LEVEL ? "TERHUBUNG GND" : "TERLEPAS",
-                     s_is_docked ? "MENDARAT" : "TIDAK MENDARAT");
-            ESP_LOGI(TAG, "Status: stok R:%u G:%u, slot Drone=%s, dock=%s, event=%u, sinkron=%lu, RX=%lu TX=%lu gagal=%lu ID=%u",
-                     (unsigned)red, (unsigned)green, slots,
-                     s_is_docked ? "YA" : "TIDAK", (unsigned)pending,
-                     (unsigned long)synced, (unsigned long)s_rx_main,
-                     (unsigned long)s_tx_count, (unsigned long)s_tx_failed,
-                     (unsigned)active_id);
+            ESP_LOGI(TAG, "RING: dock=%s stok=R%u/G%u slot=%s sinkron=%lu reset=%lu siap=%s event=%u RX1=%lu TX2=%lu gagal=%lu drone=%u",
+                     s_is_docked ? "YA" : "TIDAK", (unsigned)red, (unsigned)green,
+                     slots, (unsigned long)synced, (unsigned long)reset_count,
+                     s_recovery_required ? "PERIKSA CARRIER" :
+                     !red && !green ? "RESET MANUAL" :
+                     pending ? "TUNGGU DRONE" :
+                     s_pull.stage != PULL_IDLE ? "MENARIK" :
+                     !s_is_docked ? "TUNGGU DOCK" : "YA", (unsigned)pending,
+                     (unsigned long)s_rx_main, (unsigned long)s_tx_count,
+                     (unsigned long)s_tx_failed, (unsigned)active_id);
         }
         vTaskDelay(pdMS_TO_TICKS(TASK_POLL_MS));
     }
@@ -538,12 +678,21 @@ static void mechanism_task(void *arg)
 
 static esp_err_t init_pins(void)
 {
+    ESP_RETURN_ON_ERROR(gpio_set_level((gpio_num_t)PIN_EN_MOTOR, 0), TAG, "Gagal menyiapkan enable LOW");
+    ESP_RETURN_ON_ERROR(pinMode(PIN_EN_MOTOR, OUTPUT), TAG, "Gagal inisialisasi enable motor");
+    digitalWrite(PIN_EN_MOTOR, LOW);
+    esp_timer_create_args_t watchdog_cfg = {
+        .callback = motor_watchdog_callback,
+        .arg = NULL,
+        .name = "prs_n20_stop"
+    };
+    ESP_RETURN_ON_ERROR(esp_timer_create(&watchdog_cfg, &s_motor_watchdog), TAG,
+                        "Gagal membuat timer pengaman motor");
     ESP_RETURN_ON_ERROR(pinMode(PIN_SW_DOCK, INPUT_PULLUP), TAG, "Gagal inisialisasi input dock");
 #if DOCK_SIMULATION_JUMPER
-    ESP_LOGW(TAG, "MODE SIMULASI DOCK: jumper GPIO%d ke GND = mendarat, lepas = tidak mendarat", PIN_SW_DOCK);
-    ESP_LOGW(TAG, "Simulasi tidak membuktikan drone hadir; uji aktuator dalam kondisi aman");
+    ESP_LOGI(TAG, "Sensor dock: jumper GPIO%d, terpasang=MENDARAT", PIN_SW_DOCK);
 #else
-    ESP_LOGI(TAG, "MODE LIMIT SWITCH: GPIO%d aktif LOW, menggunakan pull-up internal", PIN_SW_DOCK);
+    ESP_LOGI(TAG, "Sensor dock: limit switch GPIO%d", PIN_SW_DOCK);
 #endif
 #if ENABLE_MANUAL_BUTTON
     ESP_RETURN_ON_ERROR(pinMode(PIN_BTN_MANUAL, INPUT_PULLUP), TAG, "Gagal inisialisasi tombol manual");
@@ -551,7 +700,6 @@ static esp_err_t init_pins(void)
     ESP_RETURN_ON_ERROR(pinMode(PIN_SR_DATA, OUTPUT), TAG, "Gagal inisialisasi data register geser");
     ESP_RETURN_ON_ERROR(pinMode(PIN_SR_CLK, OUTPUT), TAG, "Gagal inisialisasi clock register geser");
     ESP_RETURN_ON_ERROR(pinMode(PIN_SR_LATCH, OUTPUT), TAG, "Gagal inisialisasi latch register geser");
-    ESP_RETURN_ON_ERROR(pinMode(PIN_EN_MOTOR, OUTPUT), TAG, "Gagal inisialisasi enable motor");
     digitalWrite(PIN_EN_MOTOR, LOW);
     digitalWrite(PIN_SR_CLK, LOW);
     digitalWrite(PIN_SR_DATA, LOW);
@@ -594,8 +742,12 @@ void app_main(void)
 
     BaseType_t ok = xTaskCreate(mechanism_task, "pantry_mechanism", 4096, NULL, 5, NULL);
     configASSERT(ok == pdPASS);
-    ESP_LOGI(TAG, "PRS Pantry Node %u siap: ring 1->2->5->1; paket %u byte",
-             (unsigned)s_node_id, (unsigned)PKT_LEN);
-    ESP_LOGW(TAG, "Mode trial: mekanisme %s, landing melalui jumper GPIO21",
-             !PRS_PHYSICAL_ENABLED ? "VIRTUAL TANPA MOTOR/SERVO" : "FISIK");
+    ESP_LOGI(TAG, "SIAP: Pantry Node %u, ring 1->2->5->1, motor=%s, N20=%u mm",
+             (unsigned)s_node_id, PRS_PHYSICAL_ENABLED ? "FISIK" : "VIRTUAL",
+             (unsigned)PRS_N20_TRAVEL_MM);
+    ESP_LOGI(TAG, "PCB: 2x74HC595, 3xL293D, 12 motor; mapping U3/U4 sesuai skematik");
+    ESP_LOGW(TAG, "N20 ASUMSI: %u RPM, puli %u mm, tempuh %llu ms; wajib kalibrasi fisik",
+             (unsigned)PRS_N20_ASSUMED_OUTPUT_RPM,
+             (unsigned)PRS_N20_ASSUMED_PULLEY_DIAMETER_MM,
+             (unsigned long long)PRS_N20_TRAVEL_TIME_MS);
 }
